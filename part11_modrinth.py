@@ -2,17 +2,67 @@ import os
 import base64
 import zipfile
 import requests
+from PyQt6.QtWidgets import (
+    QDialog, QVBoxLayout, QLabel, QListWidget, QListWidgetItem,
+    QPushButton, QHBoxLayout, QMessageBox, QInputDialog
+)
+from PyQt6.QtCore import Qt
+from part05_instances import InstanceManager
 
-def _u(b64_str: str) -> str:
-    return base64.b64decode(b64_str).decode("utf-8")
+def _u(s: str) -> str:
+    return base64.b64decode(s).decode("utf-8")
 
 MODRINTH_API = _u("aHR0cHM6Ly9hcGkubW9kcmludGguY29tL3Yy")
 HANGAR_API = _u("aHR0cHM6Ly9oYW5nYXIucGFwZXJtYy5pby9hcGkvdjE=")
 SPIGET_API = _u("aHR0cHM6Ly9hcGkuc3BpZ2V0Lm9yZy92Mg==")
 GITHUB_API = _u("aHR0cHM6Ly9hcGkuZ2l0aHViLmNvbQ==")
 
+class VersionSelectDialog(QDialog):
+    def __init__(self, title: str, versions_list: list[dict], parent=None):
+        super().__init__(parent)
+        self.setWindowTitle(f"Выбор версии — {title}")
+        self.resize(620, 420)
+        self.selected_version = None
+
+        layout = QVBoxLayout(self)
+        layout.addWidget(QLabel(f"Доступные версии для «{title}» (выберите нужную и нажмите «Скачать»):"))
+
+        self.list_widget = QListWidget()
+        for v in versions_list:
+            g_vers = ", ".join(v.get("game_versions", [])) or "Любая версия"
+            loaders = ", ".join(v.get("loaders", [])) or "Любое ядро"
+            v_name = v.get("version_number") or v.get("name") or "Релиз"
+            item = QListWidgetItem(f"[{g_vers}] ({loaders}) — {v_name}")
+            item.setData(Qt.ItemDataRole.UserRole, v)
+            self.list_widget.addItem(item)
+
+        if self.list_widget.count() > 0:
+            self.list_widget.setCurrentRow(0)
+
+        self.list_widget.itemDoubleClicked.connect(self.accept_selection)
+        layout.addWidget(self.list_widget)
+
+        btn_row = QHBoxLayout()
+        btn_cancel = QPushButton("Отмена")
+        btn_cancel.clicked.connect(self.reject)
+        btn_download = QPushButton("Скачать")
+        btn_download.setObjectName("LaunchBtn")
+        btn_download.clicked.connect(self.accept_selection)
+
+        btn_row.addStretch()
+        btn_row.addWidget(btn_cancel)
+        btn_row.addWidget(btn_download)
+        layout.addLayout(btn_row)
+
+    def accept_selection(self):
+        curr = self.list_widget.currentItem()
+        if not curr:
+            QMessageBox.warning(self, "Выбор", "Сначала выберите версию из списка.")
+            return
+        self.selected_version = curr.data(Qt.ItemDataRole.UserRole)
+        self.accept()
 class ModrinthAPI:
-    HEADERS = {"User-Agent": "JaBeLauncher/2.0 (Java & Bedrock Speedrun Launcher)"}
+    HEADERS = {"User-Agent": "JaBeLauncher/2.2"}
 
     @classmethod
     def search_multi(cls, source: str, query: str, project_type: str = "mod", limit: int = 25) -> list[dict]:
@@ -21,141 +71,134 @@ class ModrinthAPI:
             params = {"query": query, "facets": f'[["project_type:{project_type}"]]', "limit": limit}
             hits = requests.get(f"{MODRINTH_API}/search", params=params, headers=cls.HEADERS, timeout=12).json().get("hits", [])
             for h in hits:
-                results.append({
-                    "source": "Modrinth",
-                    "id": h["project_id"],
-                    "title": h["title"],
-                    "desc": h.get("description", "")[:75],
-                    "type": project_type
-                })
-
+                results.append({"source": "Modrinth", "id": h["project_id"], "title": h["title"], "desc": h.get("description", "")[:75], "type": project_type})
         elif source == "Hangar":
             data = requests.get(f"{HANGAR_API}/projects", params={"q": query, "limit": limit}, headers=cls.HEADERS, timeout=12).json()
             for h in data.get("result", []):
-                results.append({
-                    "source": "Hangar",
-                    "id": h["namespace"]["slug"],
-                    "owner": h["namespace"]["owner"],
-                    "title": h["name"],
-                    "desc": h.get("description", "")[:75],
-                    "type": "mod"
-                })
-
+                results.append({"source": "Hangar", "id": h["namespace"]["slug"], "owner": h["namespace"]["owner"], "title": h["name"], "desc": h.get("description", "")[:75], "type": "mod"})
         elif source == "Spiget (Spigot)":
             hits = requests.get(f"{SPIGET_API}/search/resources/{query}", params={"size": limit}, headers=cls.HEADERS, timeout=12).json()
             for h in hits:
                 if not h.get("external", False):
-                    results.append({
-                        "source": "Spiget",
-                        "id": str(h["id"]),
-                        "title": h["name"],
-                        "desc": h.get("tag", "")[:75],
-                        "type": "mod"
-                    })
-
+                    results.append({"source": "Spiget", "id": str(h["id"]), "title": h["name"], "desc": h.get("tag", "")[:75], "type": "mod"})
         elif source == "GitHub":
             items = requests.get(f"{GITHUB_API}/search/repositories", params={"q": f"{query} minecraft mod", "per_page": limit}, headers=cls.HEADERS, timeout=12).json().get("items", [])
             for h in items:
-                results.append({
-                    "source": "GitHub",
-                    "id": h["full_name"],
-                    "title": h["name"],
-                    "desc": (h.get("description") or "")[:75],
-                    "type": "mod"
-                })
+                results.append({"source": "GitHub", "id": h["full_name"], "title": h["name"], "desc": (h.get("description") or "")[:75], "type": "mod"})
         return results
 
     @classmethod
-    def install_item(cls, item_data: dict, mc_version: str, loader: str, mc_dir: str, log_cb=None) -> bool:
+    def fetch_available_versions(cls, item_data: dict) -> list[dict]:
         src = item_data["source"]
+        formatted = []
         if src == "Modrinth":
-            return cls._install_modrinth(item_data["id"], mc_version, loader, mc_dir, item_data["type"], log_cb)
+            for v in requests.get(f"{MODRINTH_API}/project/{item_data['id']}/version", headers=cls.HEADERS, timeout=12).json():
+                formatted.append({"source": "Modrinth", "version_number": v.get("version_number", "unknown"), "name": v.get("name", ""), "game_versions": v.get("game_versions", []), "loaders": v.get("loaders", []), "raw": v})
         elif src == "Hangar":
-            return cls._install_hangar(item_data["owner"], item_data["id"], mc_dir, log_cb)
+            for v in requests.get(f"{HANGAR_API}/projects/{item_data['owner']}/{item_data['id']}/versions", params={"limit": 25}, headers=cls.HEADERS, timeout=12).json().get("result", []):
+                for _, dl_info in v.get("downloads", {}).items():
+                    u = dl_info.get("downloadUrl") or dl_info.get("externalUrl")
+                    if u and u.endswith(".jar"):
+                        formatted.append({"source": "Hangar", "version_number": v.get("name", "release"), "game_versions": v.get("platformDependencies", {}).get("PAPER", []), "loaders": ["paper", "spigot"], "dl_url": u})
+                        break
         elif src == "Spiget":
-            return cls._install_spiget(item_data["id"], item_data["title"], mc_dir, log_cb)
+            formatted.append({"source": "Spiget", "version_number": "Latest Release", "game_versions": ["Spigot / Paper"], "loaders": ["spigot"], "res_id": item_data["id"], "title": item_data["title"]})
         elif src == "GitHub":
-            return cls._install_github(item_data["id"], mc_dir, log_cb)
-        return False
+            releases = requests.get(f"{GITHUB_API}/repos/{item_data['id']}/releases", headers=cls.HEADERS, timeout=12).json()
+            if isinstance(releases, list):
+                for rel in releases:
+                    for asset in rel.get("assets", []):
+                        if asset["name"].endswith(".jar") and not asset["name"].endswith(("-sources.jar", "-dev.jar")):
+                            formatted.append({"source": "GitHub", "version_number": rel.get("tag_name", asset["name"]), "name": asset["name"], "game_versions": [rel.get("name") or "GitHub Release"], "loaders": ["fabric", "forge", "neoforge"], "dl_url": asset["browser_download_url"], "filename": asset["name"]})
+        return formatted
 
     @classmethod
-    def _install_modrinth(cls, project_id: str, mc_version: str, loader: str, mc_dir: str, project_type: str, log_cb=None, visited=None) -> bool:
-        if visited is None:
-            visited = set()
-        if project_id in visited:
-            return True
-        visited.add(project_id)
+    def install_item(cls, item_data: dict, mc_version: str, loader: str, mc_dir: str, log_cb=None, parent=None) -> bool:
+        versions = cls.fetch_available_versions(item_data)
+        if not versions:
+            return False
 
-        versions = requests.get(f"{MODRINTH_API}/project/{project_id}/version", headers=cls.HEADERS, timeout=12).json()
-        require_loader = project_type in ("mod", "modpack")
+        # 1. Сначала показываем все доступные версии без проверки сборки
+        dlg = VersionSelectDialog(item_data["title"], versions, parent)
+        if not dlg.exec() or not dlg.selected_version:
+            return False
 
-        for ver in versions:
-            if mc_version not in ver.get("game_versions", []):
-                continue
-            if require_loader and loader != "vanilla" and loader not in ver.get("loaders", []):
-                continue
+        chosen = dlg.selected_version
+        target_mc_ver = mc_version if (mc_version and mc_version in chosen.get("game_versions", [])) else (
+            chosen["game_versions"][0] if chosen.get("game_versions") else (mc_version or "1.20.1")
+        )
 
-            target_folder = cls._resolve_target_folder(mc_dir, project_type)
-            os.makedirs(target_folder, exist_ok=True)
+        # 2. Проверяем/выбираем сборку ТОЛЬКО после нажатия «Скачать»
+        if not mc_dir:
+            existing = InstanceManager.list_instances()
+            choices = ["+ Создать новую сборку автоматически"] + [f"{i['name']} ({i['mc_version']})" for i in existing]
+            pick, ok = QInputDialog.getItem(
+                parent, "Куда установить файл?",
+                f"Выберите сборку для «{item_data['title']}» ({target_mc_ver}):",
+                choices, 0, False
+            )
+            if not ok:
+                return False
 
-            primary_file = next((f for f in ver["files"] if f.get("primary")), ver["files"][0])
-            dest_path = os.path.join(target_folder, primary_file["filename"])
-            cls._download_file(primary_file["url"], dest_path, log_cb)
+            if pick.startswith("+ Создать"):
+                mod_loaders = chosen.get("loaders", [])
+                auto_loader = next((l for l in ("fabric", "neoforge", "forge", "quilt") if l in mod_loaders), "fabric")
+                new_inst = InstanceManager.create_instance(f"{item_data['title']}_{target_mc_ver}", target_mc_ver, auto_loader)
+                mc_dir = new_inst["mc_path"]
+                loader = auto_loader
+                if parent and hasattr(parent, "refresh_instances"):
+                    parent.refresh_instances()
+            else:
+                idx = choices.index(pick) - 1
+                mc_dir = existing[idx]["mc_path"]
+                loader = existing[idx]["loader"]
 
-            if project_type == "world" and dest_path.endswith(".zip"):
-                with zipfile.ZipFile(dest_path, "r") as zf:
-                    zf.extractall(target_folder)
-                os.remove(dest_path)
+        src = chosen["source"]
+        if src == "Modrinth":
+            return cls._install_modrinth_version(chosen["raw"], target_mc_ver, loader, mc_dir, item_data["type"], log_cb)
 
-            for dep in ver.get("dependencies", []):
-                if dep.get("dependency_type") == "required" and dep.get("project_id"):
-                    if log_cb:
-                        log_cb(f"[Modrinth] Автозагрузка библиотеки ({dep['project_id']})...")
-                    cls._install_modrinth(dep["project_id"], mc_version, loader, mc_dir, "mod", log_cb, visited)
-            return True
-        return False
-
-    @classmethod
-    def _install_hangar(cls, owner: str, slug: str, mc_dir: str, log_cb=None) -> bool:
-        vers = requests.get(f"{HANGAR_API}/projects/{owner}/{slug}/versions", params={"limit": 5}, headers=cls.HEADERS, timeout=12).json().get("result", [])
-        for v in vers:
-            for platform, dl_info in v.get("downloads", {}).items():
-                dl_url = dl_info.get("downloadUrl") or dl_info.get("externalUrl")
-                if dl_url and dl_url.endswith(".jar"):
-                    mods_dir = os.path.join(mc_dir, "mods")
-                    os.makedirs(mods_dir, exist_ok=True)
-                    fname = dl_url.split("/")[-1]
-                    cls._download_file(dl_url, os.path.join(mods_dir, fname), log_cb)
-                    return True
-        return False
-
-    @classmethod
-    def _install_spiget(cls, res_id: str, title: str, mc_dir: str, log_cb=None) -> bool:
-        mods_dir = os.path.join(mc_dir, "mods")
-        os.makedirs(mods_dir, exist_ok=True)
-        safe_name = "".join(c for c in title if c.isalnum() or c in " _-").strip() or f"spigot_{res_id}"
-        dest = os.path.join(mods_dir, f"{safe_name}.jar")
-        cls._download_file(f"{SPIGET_API}/resources/{res_id}/download", dest, log_cb)
+        target_folder = cls._resolve_target_folder(mc_dir, "mod", target_mc_ver)
+        os.makedirs(target_folder, exist_ok=True)
+        if src == "Hangar":
+            cls._download_file(chosen["dl_url"], os.path.join(target_folder, chosen["dl_url"].split("/")[-1]), log_cb)
+        elif src == "Spiget":
+            safe_name = "".join(c for c in chosen["title"] if c.isalnum() or c in " _-").strip() or f"spigot_{chosen['res_id']}"
+            cls._download_file(f"{SPIGET_API}/resources/{chosen['res_id']}/download", os.path.join(target_folder, f"{safe_name}.jar"), log_cb)
+        elif src == "GitHub":
+            cls._download_file(chosen["dl_url"], os.path.join(target_folder, chosen["filename"]), log_cb)
         return True
 
     @classmethod
-    def _install_github(cls, repo_full_name: str, mc_dir: str, log_cb=None) -> bool:
-        releases = requests.get(f"{GITHUB_API}/repos/{repo_full_name}/releases", headers=cls.HEADERS, timeout=12).json()
-        if not isinstance(releases, list):
-            return False
-        for rel in releases:
-            for asset in rel.get("assets", []):
-                if asset["name"].endswith(".jar") and not asset["name"].endswith(("-sources.jar", "-dev.jar")):
-                    mods_dir = os.path.join(mc_dir, "mods")
-                    os.makedirs(mods_dir, exist_ok=True)
-                    cls._download_file(asset["browser_download_url"], os.path.join(mods_dir, asset["name"]), log_cb)
-                    return True
-        return False
+    def _install_modrinth_version(cls, ver_obj: dict, mc_version: str, loader: str, mc_dir: str, project_type: str, log_cb=None, visited=None) -> bool:
+        target_folder = cls._resolve_target_folder(mc_dir, project_type, mc_version)
+        os.makedirs(target_folder, exist_ok=True)
+        primary_file = next((f for f in ver_obj["files"] if f.get("primary")), ver_obj["files"][0])
+        dest_path = os.path.join(target_folder, primary_file["filename"])
+        cls._download_file(primary_file["url"], dest_path, log_cb)
+
+        if project_type == "world" and dest_path.endswith(".zip"):
+            with zipfile.ZipFile(dest_path, "r") as zf:
+                zf.extractall(target_folder)
+            os.remove(dest_path)
+
+        visited = visited or set()
+        for dep in ver_obj.get("dependencies", []):
+            dep_id = dep.get("project_id")
+            if dep.get("dependency_type") == "required" and dep_id and dep_id not in visited:
+                visited.add(dep_id)
+                for dv in requests.get(f"{MODRINTH_API}/project/{dep_id}/version", headers=cls.HEADERS, timeout=12).json():
+                    if mc_version in dv.get("game_versions", []) and (loader == "vanilla" or loader in dv.get("loaders", [])):
+                        cls._install_modrinth_version(dv, mc_version, loader, mc_dir, "mod", log_cb, visited)
+                        break
+        return True
 
     @staticmethod
-    def _resolve_target_folder(mc_dir: str, project_type: str) -> str:
-        mapping = {"mod": "mods", "modpack": "modpacks", "resourcepack": "resourcepacks", "shader": "shaderpacks", "world": "saves"}
-        return os.path.join(mc_dir, mapping.get(project_type, "mods"))
+    def _resolve_target_folder(mc_dir: str, project_type: str, mc_version: str = "") -> str:
+        mapping = {"mod": "mods", "modpack": "modpacks", "datapack": "datapacks", "resourcepack": "resourcepacks", "shader": "shaderpacks", "world": "saves"}
+        base_cat = mapping.get(project_type, "mods")
+        if mc_version and base_cat in ("mods", "resourcepacks", "shaderpacks", "saves", "datapacks"):
+            return os.path.join(mc_dir, f"{base_cat}_{mc_version.replace(' ', '_')}")
+        return os.path.join(mc_dir, base_cat)
 
     @staticmethod
     def _download_file(url: str, dest_path: str, log_cb=None):

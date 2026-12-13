@@ -32,5 +32,6 @@ echo numpy
 echo pyinstaller
 ) > "JaBe_Source_For_Devs\requirements.txt"
 
-echo Готово! Чистая папка JaBe_Source_For_Devs со всем кодом создана!
+echo Готово! Свежий пакет исходников для программистов лежит в JaBe_Source_For_Devs!
 pause
+

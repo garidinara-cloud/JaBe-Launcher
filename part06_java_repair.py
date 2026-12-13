@@ -1,5 +1,7 @@
 import os
 import shutil
+import zipfile
+import subprocess
 import minecraft_launcher_lib as mclib
 
 class JavaRepairManager:
@@ -43,16 +45,70 @@ class JavaRepairManager:
             return cls._cached_release_versions
 
     @staticmethod
-    def verify_and_repair_files(mc_version: str, mc_dir: str, log_callback=None):
+    def delete_corrupted_files(mc_dir: str, log_callback=None) -> int:
+        removed_count = 0
+        # 1. Проверка и удаление битых .jar / .json файлов в libraries и versions
+        for sub in ("libraries", "versions"):
+            target_dir = os.path.join(mc_dir, sub)
+            if not os.path.exists(target_dir):
+                continue
+            for root, _, files in os.walk(target_dir):
+                for fname in files:
+                    fpath = os.path.join(root, fname)
+                    is_broken = False
+                    if os.path.getsize(fpath) == 0:
+                        is_broken = True
+                    elif fname.endswith(".jar"):
+                        try:
+                            with zipfile.ZipFile(fpath, "r") as zf:
+                                if zf.testzip() is not None:
+                                    is_broken = True
+                        except Exception:
+                            is_broken = True
+                    if is_broken:
+                        try:
+                            os.remove(fpath)
+                            removed_count += 1
+                            if log_callback:
+                                log_callback(f"[Удаление битых] Удалён повреждённый файл: {fname}")
+                        except Exception:
+                            pass
+
+        # 2. Проверка встроенной Java
+        runtime_dir = os.path.join(mc_dir, "runtime")
+        if os.path.exists(runtime_dir):
+            for root, _, files in os.walk(runtime_dir):
+                if "java.exe" in files or "javaw.exe" in files:
+                    exe_name = "java.exe" if "java.exe" in files else "javaw.exe"
+                    exe_path = os.path.join(root, exe_name)
+                    try:
+                        flags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
+                        res = subprocess.run([exe_path, "-version"], capture_output=True, timeout=10, creationflags=flags)
+                        if res.returncode != 0:
+                            raise RuntimeError("Java error")
+                    except Exception:
+                        shutil.rmtree(runtime_dir, ignore_errors=True)
+                        removed_count += 1
+                        if log_callback:
+                            log_callback("[Удаление битых] Удалена сломанная папка runtime (Java).")
+                        break
+
+        if log_callback:
+            log_callback(f"[JaBe] Очистка завершена. Удалено битых объектов: {removed_count}")
+        return removed_count
+
+    @classmethod
+    def verify_and_repair_files(cls, mc_version: str, mc_dir: str, log_callback=None):
         cb = {
             "setStatus": lambda text: log_callback(f"[Проверка файлов] {text}") if log_callback else None,
             "setProgress": lambda val: None,
             "setMax": lambda val: None
         }
         if log_callback:
-            log_callback(f"[JaBe] Запуск глубокой проверки и починки файлов для версии {mc_version}...")
+            log_callback(f"[JaBe] Запуск проверки и докачки файлов для версии {mc_version}...")
 
+        cls.delete_corrupted_files(mc_dir, log_callback)
         mclib.install.install_minecraft_version(mc_version, mc_dir, callback=cb)
 
         if log_callback:
-            log_callback(f"[JaBe] Проверка завершена. Все файлы версии {mc_version} исправны!")
+            log_callback(f"[JaBe] Проверка завершена. Все файлы для {mc_version} исправны!")

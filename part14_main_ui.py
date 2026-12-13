@@ -109,6 +109,10 @@ class JaBeMainWindow(QMainWindow):
         btn_repair.clicked.connect(self.repair_selected_instance)
         side_layout.addWidget(btn_repair)
 
+        btn_del_broken = QPushButton("Удалить повреждённые файлы")
+        btn_del_broken.clicked.connect(self.delete_broken_files_ui)
+        side_layout.addWidget(btn_del_broken)
+
         btn_folder = QPushButton("Открыть папку сборки")
         btn_folder.clicked.connect(self.open_selected_folder)
         side_layout.addWidget(btn_folder)
@@ -253,6 +257,15 @@ class JaBeMainWindow(QMainWindow):
         JavaRepairManager.verify_and_repair_files(inst["mc_version"], inst["mc_path"], self.console.append)
         QMessageBox.information(self, "Починка завершена", "Все битые файлы проверены и восстановлены!")
 
+    def delete_broken_files_ui(self):
+        inst = self.get_selected_instance()
+        if not inst:
+            QMessageBox.information(self, "Выбор сборки", "Сначала выберите сборку в списке.")
+            return
+        self.tabs.setCurrentWidget(self.console)
+        count = JavaRepairManager.delete_corrupted_files(inst["mc_path"], self.console.append)
+        QMessageBox.information(self, "Очистка завершена", f"Удалено повреждённых файлов: {count}.\nНажмите «Играть», чтобы скачать их заново.")
+
     def play_selected_instance(self):
         if not self.auth.account:
             QMessageBox.warning(self, "Только лицензия", "JaBe работает только с лицензией Microsoft. Нажмите «Войти Microsoft».")
@@ -265,7 +278,6 @@ class JaBeMainWindow(QMainWindow):
 
         is_sr = self.chk_speedrun.isChecked()
 
-        # Проверка версии и модов запускается ТОЛЬКО при включённой галочке «Режим Спидрана»
         if is_sr:
             show_snaps = self.settings.get("show_snapshots", True)
             versions = JavaRepairManager.get_all_versions(include_snapshots=show_snaps)[:50]
@@ -278,11 +290,11 @@ class JaBeMainWindow(QMainWindow):
             inst = inst.copy()
             inst["mc_version"] = chosen_ver
 
-            mods = JavaGameRunner.get_installed_mods(inst["mc_path"])
+            mods = JavaGameRunner.get_installed_mods(inst["mc_path"], inst["mc_version"])
             mods_text = "\n".join(mods) if mods else "Моды отсутствуют (чистая Ванилла)"
             confirm = QMessageBox.question(
                 self, "Спидран: Проверка модов перед запуском",
-                f"Обнаруженные моды в папке mods:\n\n{mods_text}\n\nНачать забег и запись экрана?"
+                f"Обнаруженные моды для версии {inst['mc_version']}:\n\n{mods_text}\n\nНачать забег и запись экрана?"
             )
             if confirm != QMessageBox.StandardButton.Yes:
                 return
@@ -321,16 +333,15 @@ class JaBeMainWindow(QMainWindow):
 
     def install_modrinth_project(self, item):
         inst = self.get_selected_instance()
-        if not inst:
-            QMessageBox.warning(self, "Выберите сборку", "Сначала выберите сборку на первой вкладке, куда ставить файл!")
-            return
+        mc_ver = inst["mc_version"] if inst else ""
+        loader = inst["loader"] if inst else "fabric"
+        mc_dir = inst["mc_path"] if inst else ""
+
         hit = self.modrinth_hits[self.list_modrinth.row(item)]
         self.tabs.setCurrentWidget(self.console)
-        ok = ModrinthAPI.install_item(hit, inst["mc_version"], inst["loader"], inst["mc_path"], self.console.append)
+        ok = ModrinthAPI.install_item(hit, mc_ver, loader, mc_dir, self.console.append, self)
         if ok:
             QMessageBox.information(self, "Установлено", f"«{hit['title']}» ({hit['source']}) и все библиотеки установлены!")
-        else:
-            QMessageBox.warning(self, "Не найдено", f"Не удалось найти подходящий релиз для {inst['mc_version']}.")
 
     def open_external_site(self, site_name: str, url: str):
         inst = self.get_selected_instance()
