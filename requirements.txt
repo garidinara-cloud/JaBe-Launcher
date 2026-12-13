@@ -1,0 +1,8 @@
+PyQt6
+minecraft-launcher-lib
+requests
+Pillow
+mss
+opencv-python
+numpy
+pyinstaller
