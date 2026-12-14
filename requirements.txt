@@ -6,3 +6,4 @@ mss
 opencv-python
 numpy
 pyinstaller
+PyQt6-WebEngine

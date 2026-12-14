@@ -1,9 +1,11 @@
 import os
+import shutil
+import zipfile
 import webbrowser
 from PyQt6.QtWidgets import (
     QMainWindow, QWidget, QHBoxLayout, QVBoxLayout, QToolBar, QListWidget,
     QListWidgetItem, QPushButton, QLabel, QMessageBox, QInputDialog,
-    QCheckBox, QTabWidget, QLineEdit, QTextEdit, QFrame, QComboBox
+    QCheckBox, QTabWidget, QLineEdit, QTextEdit, QFrame, QComboBox, QFileDialog
 )
 from PyQt6.QtGui import QAction, QIcon, QPixmap
 from PyQt6.QtCore import Qt, QSize
@@ -19,6 +21,7 @@ from part10_bedrock import BedrockManager
 from part11_modrinth import ModrinthAPI
 from part12_external_sites import ExternalCatalogWatcher
 from part13_settings_ui import PrismSettingsDialog
+from part16_bg_watcher import BackgroundDownloadsWatcher
 
 class JaBeMainWindow(QMainWindow):
     def __init__(self):
@@ -36,6 +39,7 @@ class JaBeMainWindow(QMainWindow):
         self.init_central_layout()
         self.refresh_instances()
         self.update_account_ui()
+        self.bg_watcher = BackgroundDownloadsWatcher(self)
 
     def init_toolbar(self):
         tb = QToolBar("Инструменты")
@@ -98,6 +102,7 @@ class JaBeMainWindow(QMainWindow):
         side_layout = QVBoxLayout(side_frame)
 
         self.chk_speedrun = QCheckBox("Режим Спидрана\n(Запись + проверка модов)")
+        self.chk_speedrun.setVisible(self.settings.get("show_speedrun_ui", True))
         side_layout.addWidget(self.chk_speedrun)
 
         btn_play = QPushButton("Играть")
@@ -146,10 +151,14 @@ class JaBeMainWindow(QMainWindow):
         btn_search = QPushButton("Найти")
         btn_search.clicked.connect(self.search_modrinth)
 
+        btn_add_lib = QPushButton("+ Добавить библиотеку / файл")
+        btn_add_lib.clicked.connect(self.manual_add_library)
+
         search_row.addWidget(self.combo_source)
         search_row.addWidget(self.combo_type)
         search_row.addWidget(self.edit_search)
         search_row.addWidget(btn_search)
+        search_row.addWidget(btn_add_lib)
         layout.addLayout(search_row)
 
         self.list_modrinth = QListWidget()
@@ -265,6 +274,40 @@ class JaBeMainWindow(QMainWindow):
         self.tabs.setCurrentWidget(self.console)
         count = JavaRepairManager.delete_corrupted_files(inst["mc_path"], self.console.append)
         QMessageBox.information(self, "Очистка завершена", f"Удалено повреждённых файлов: {count}.\nНажмите «Играть», чтобы скачать их заново.")
+    def manual_add_library(self):
+        inst = self.get_selected_instance()
+        if not inst:
+            QMessageBox.warning(self, "Выбор сборки", "Сначала выберите сборку на первой вкладке!")
+            return
+        files, _ = QFileDialog.getOpenFileNames(
+            self, "Выберите библиотеку (.jar), мод или карту (.zip)", "",
+            "Файлы Minecraft (*.jar *.zip *.mcpack *.mcworld);;Все файлы (*.*)"
+        )
+        if not files:
+            return
+
+        ver_suffix = f"_{inst['mc_version'].replace(' ', '_')}"
+        for fpath in files:
+            fname = os.path.basename(fpath)
+            low = fname.lower()
+            if low.endswith(".zip") and ExternalCatalogWatcher._is_world_zip(fpath):
+                saves_dir = os.path.join(inst["mc_path"], f"saves{ver_suffix}", os.path.splitext(fname)[0])
+                os.makedirs(saves_dir, exist_ok=True)
+                with zipfile.ZipFile(fpath, "r") as zf:
+                    zf.extractall(saves_dir)
+                self.console.append(f"[Карта добавлена] {fname} -> saves{ver_suffix}")
+            elif low.endswith(".zip") and ExternalCatalogWatcher._is_resourcepack_zip(fpath):
+                rp_dir = os.path.join(inst["mc_path"], f"resourcepacks{ver_suffix}")
+                os.makedirs(rp_dir, exist_ok=True)
+                shutil.copy2(fpath, os.path.join(rp_dir, fname))
+                self.console.append(f"[Ресурспак добавлен] {fname} -> resourcepacks{ver_suffix}")
+            else:
+                mods_dir = os.path.join(inst["mc_path"], f"mods{ver_suffix}")
+                os.makedirs(mods_dir, exist_ok=True)
+                shutil.copy2(fpath, os.path.join(mods_dir, fname))
+                self.console.append(f"[Библиотека / Мод добавлен] {fname} -> mods{ver_suffix}")
+
+        QMessageBox.information(self, "Готово", f"Успешно добавлено файлов в сборку ({inst['mc_version']}): {len(files)}")
 
     def play_selected_instance(self):
         if not self.auth.account:
@@ -276,7 +319,7 @@ class JaBeMainWindow(QMainWindow):
             QMessageBox.information(self, "Нет сборки", "Нажмите «+ Добавить сборку» в верхнем меню.")
             return
 
-        is_sr = self.chk_speedrun.isChecked()
+        is_sr = self.chk_speedrun.isVisible() and self.chk_speedrun.isChecked()
 
         if is_sr:
             show_snaps = self.settings.get("show_snapshots", True)
@@ -318,7 +361,8 @@ class JaBeMainWindow(QMainWindow):
                 webbrowser.open("https://speedrun.com")
 
     def launch_bedrock_mode(self):
-        BedrockManager.launch_bedrock(self, self.settings, self.chk_speedrun.isChecked())
+        is_sr = self.chk_speedrun.isVisible() and self.chk_speedrun.isChecked()
+        BedrockManager.launch_bedrock(self, self.settings, is_sr)
 
     def search_modrinth(self):
         query = self.edit_search.text().strip()
@@ -346,11 +390,21 @@ class JaBeMainWindow(QMainWindow):
     def open_external_site(self, site_name: str, url: str):
         inst = self.get_selected_instance()
         mc_dir = inst["mc_path"] if inst else os.path.expanduser("~")
-        count = ExternalCatalogWatcher.open_catalog_and_import(self, site_name, url, mc_dir, self.console.append)
+        mc_ver = inst["mc_version"] if inst else ""
+        auto_mode = not self.settings.get("import_only_from_buttons", True)
+        count = ExternalCatalogWatcher.open_catalog_and_import(
+            self, site_name, url, mc_dir, mc_ver, self.console.append, auto_mode
+        )
+        self.bg_watcher.sync_now()
         if count:
-            QMessageBox.information(self, "Автоимпорт", f"Успешно перенесено файлов: {count}")
+            QMessageBox.information(self, "Автоимпорт", f"Тихо перенесено, распаковано и очищено из Загрузок: {count}")
 
     def open_settings(self):
         dlg = PrismSettingsDialog(self)
         if dlg.exec():
             self.settings = dlg.settings
+            show_sr = self.settings.get("show_speedrun_ui", True)
+            self.chk_speedrun.setVisible(show_sr)
+            if not show_sr:
+                self.chk_speedrun.setChecked(False)
+            self.bg_watcher.sync_now()

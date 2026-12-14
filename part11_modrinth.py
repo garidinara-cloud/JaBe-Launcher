@@ -8,6 +8,7 @@ from PyQt6.QtWidgets import (
 )
 from PyQt6.QtCore import Qt
 from part05_instances import InstanceManager
+from part17_universal_deps import UniversalDependencyResolver
 
 def _u(s: str) -> str:
     return base64.b64decode(s).decode("utf-8")
@@ -21,7 +22,7 @@ class VersionSelectDialog(QDialog):
     def __init__(self, title: str, versions_list: list[dict], parent=None):
         super().__init__(parent)
         self.setWindowTitle(f"Выбор версии — {title}")
-        self.resize(620, 420)
+        self.resize(650, 440)
         self.selected_version = None
 
         layout = QVBoxLayout(self)
@@ -32,7 +33,9 @@ class VersionSelectDialog(QDialog):
             g_vers = ", ".join(v.get("game_versions", [])) or "Любая версия"
             loaders = ", ".join(v.get("loaders", [])) or "Любое ядро"
             v_name = v.get("version_number") or v.get("name") or "Релиз"
-            item = QListWidgetItem(f"[{g_vers}] ({loaders}) — {v_name}")
+            deps_count = v.get("deps_count", 0)
+            dep_tag = f" | + Библиотеки ({deps_count} шт.)" if deps_count > 0 else ""
+            item = QListWidgetItem(f"[{g_vers}] ({loaders}) — {v_name}{dep_tag}")
             item.setData(Qt.ItemDataRole.UserRole, v)
             self.list_widget.addItem(item)
 
@@ -62,7 +65,7 @@ class VersionSelectDialog(QDialog):
         self.selected_version = curr.data(Qt.ItemDataRole.UserRole)
         self.accept()
 class ModrinthAPI:
-    HEADERS = {"User-Agent": "JaBeLauncher/2.2"}
+    HEADERS = {"User-Agent": "JaBeLauncher/3.0"}
 
     @classmethod
     def search_multi(cls, source: str, query: str, project_type: str = "mod", limit: int = 25) -> list[dict]:
@@ -93,7 +96,16 @@ class ModrinthAPI:
         formatted = []
         if src == "Modrinth":
             for v in requests.get(f"{MODRINTH_API}/project/{item_data['id']}/version", headers=cls.HEADERS, timeout=12).json():
-                formatted.append({"source": "Modrinth", "version_number": v.get("version_number", "unknown"), "name": v.get("name", ""), "game_versions": v.get("game_versions", []), "loaders": v.get("loaders", []), "raw": v})
+                req_deps = [d for d in v.get("dependencies", []) if d.get("dependency_type") == "required"]
+                formatted.append({
+                    "source": "Modrinth",
+                    "version_number": v.get("version_number", "unknown"),
+                    "name": v.get("name", ""),
+                    "game_versions": v.get("game_versions", []),
+                    "loaders": v.get("loaders", []),
+                    "deps_count": len(req_deps),
+                    "raw": v
+                })
         elif src == "Hangar":
             for v in requests.get(f"{HANGAR_API}/projects/{item_data['owner']}/{item_data['id']}/versions", params={"limit": 25}, headers=cls.HEADERS, timeout=12).json().get("result", []):
                 for _, dl_info in v.get("downloads", {}).items():
@@ -111,14 +123,12 @@ class ModrinthAPI:
                         if asset["name"].endswith(".jar") and not asset["name"].endswith(("-sources.jar", "-dev.jar")):
                             formatted.append({"source": "GitHub", "version_number": rel.get("tag_name", asset["name"]), "name": asset["name"], "game_versions": [rel.get("name") or "GitHub Release"], "loaders": ["fabric", "forge", "neoforge"], "dl_url": asset["browser_download_url"], "filename": asset["name"]})
         return formatted
-
     @classmethod
     def install_item(cls, item_data: dict, mc_version: str, loader: str, mc_dir: str, log_cb=None, parent=None) -> bool:
         versions = cls.fetch_available_versions(item_data)
         if not versions:
             return False
 
-        # 1. Сначала показываем все доступные версии без проверки сборки
         dlg = VersionSelectDialog(item_data["title"], versions, parent)
         if not dlg.exec() or not dlg.selected_version:
             return False
@@ -128,7 +138,6 @@ class ModrinthAPI:
             chosen["game_versions"][0] if chosen.get("game_versions") else (mc_version or "1.20.1")
         )
 
-        # 2. Проверяем/выбираем сборку ТОЛЬКО после нажатия «Скачать»
         if not mc_dir:
             existing = InstanceManager.list_instances()
             choices = ["+ Создать новую сборку автоматически"] + [f"{i['name']} ({i['mc_version']})" for i in existing]
@@ -159,13 +168,22 @@ class ModrinthAPI:
 
         target_folder = cls._resolve_target_folder(mc_dir, "mod", target_mc_ver)
         os.makedirs(target_folder, exist_ok=True)
+        dest_jar = ""
         if src == "Hangar":
-            cls._download_file(chosen["dl_url"], os.path.join(target_folder, chosen["dl_url"].split("/")[-1]), log_cb)
+            dest_jar = os.path.join(target_folder, chosen["dl_url"].split("/")[-1])
+            cls._download_file(chosen["dl_url"], dest_jar, log_cb)
         elif src == "Spiget":
             safe_name = "".join(c for c in chosen["title"] if c.isalnum() or c in " _-").strip() or f"spigot_{chosen['res_id']}"
-            cls._download_file(f"{SPIGET_API}/resources/{chosen['res_id']}/download", os.path.join(target_folder, f"{safe_name}.jar"), log_cb)
+            dest_jar = os.path.join(target_folder, f"{safe_name}.jar")
+            cls._download_file(f"{SPIGET_API}/resources/{chosen['res_id']}/download", dest_jar, log_cb)
         elif src == "GitHub":
-            cls._download_file(chosen["dl_url"], os.path.join(target_folder, chosen["filename"]), log_cb)
+            dest_jar = os.path.join(target_folder, chosen["filename"])
+            cls._download_file(chosen["dl_url"], dest_jar, log_cb)
+
+        if dest_jar and os.path.exists(dest_jar):
+            UniversalDependencyResolver.resolve_and_download_for_jar(
+                dest_jar, target_folder, target_mc_ver, loader, log_cb
+            )
         return True
 
     @classmethod
@@ -182,10 +200,16 @@ class ModrinthAPI:
             os.remove(dest_path)
 
         visited = visited or set()
-        for dep in ver_obj.get("dependencies", []):
+        req_deps = [d for d in ver_obj.get("dependencies", []) if d.get("dependency_type") == "required" and d.get("project_id")]
+        if req_deps and log_cb:
+            log_cb(f"[Библиотеки] Обнаружено обязательных библиотек для мода: {len(req_deps)} шт.")
+
+        for dep in req_deps:
             dep_id = dep.get("project_id")
-            if dep.get("dependency_type") == "required" and dep_id and dep_id not in visited:
+            if dep_id not in visited:
                 visited.add(dep_id)
+                if log_cb:
+                    log_cb(f"[Библиотека] Скачивание библиотеки (ID: {dep_id})...")
                 for dv in requests.get(f"{MODRINTH_API}/project/{dep_id}/version", headers=cls.HEADERS, timeout=12).json():
                     if mc_version in dv.get("game_versions", []) and (loader == "vanilla" or loader in dv.get("loaders", [])):
                         cls._install_modrinth_version(dv, mc_version, loader, mc_dir, "mod", log_cb, visited)
